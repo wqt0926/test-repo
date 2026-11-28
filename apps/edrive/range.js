@@ -5,7 +5,7 @@
  *   driving:    % of charge per km (engine off, climate draw taken out), last LEARN_KM km - overall
  *               and per speed band (SPEED_BANDS: faster = more per km); a band with little driving
  *               leans on the overall value. The range uses the band of your current pace.
- *   climate:    climate control + on-board electrics, % of charge per HOUR: heating when cold,
+ *   climate:    climate control + on-board draw, % of charge per HOUR: heating when cold,
  *               A/C when hot. Learned per outside-temperature band (BANDS) from standing /
  *               creeping with the engine off; until there is 15 minutes of it in a band the
  *               typical draw for the temperature (AUX_KW) is used, from an hour on only its own.
@@ -22,13 +22,12 @@
  *   comfort:    seat and steering-wheel heating (kW, estimated in main.js from their levels): on
  *               with or without the climate, so taken out of every stretch before it teaches
  *               anything, and added back for the range.
- *   speed:      typical speed of electric driving, stops in traffic included (up to STOP_H after
- *               moving; longer is parking): the climate draw costs range by the hour, so per km it
- *               is draw / speed (more of it in slow traffic)
+ *   speed:      typical speed of electric driving in km/h (including stops in traffic).
  *
  * Range per % = 1 / (driving % per km at the pace + (climate + comfort % per hour) / pace).
  * The state is a plain object (persisted by the app): { learn: {km, pct}, drive: {band: {km, pct}},
- * driveOff: {band: {km, pct}}, aux / acAux: {band: {h, pct}}, base: {h, pct}, evSpeed: {km, h} }. Older entries fade out (each total is scaled down past its limit).
+ * driveOff: {band: {km, pct}}, aux / acAux: {band: {h, pct}}, base: {h, pct}, evSpeed: {km, h} }.
+ * Older entries fade out (each total is scaled down past its limit).
  */
 const LEARN_KM = 60;             // electric driving remembered for the use per km
 const AUX_H = 2;                 // hours of climate draw remembered per temperature band
@@ -36,8 +35,8 @@ const SPEED_H = 3;               // hours of electric driving remembered for the
 const BANDS = [-5, 5, 15, 25];   // outside-temperature bands (°C)
 const STOP_H = 5 / 60;           // standing this long after moving still counts as a stop in traffic
 const SPEED_BANDS = [35, 60, 85, 110];   // km/h: city / town / country / fast / motorway
-const BAND_KM = 30;              // km remembered per speed band
-const BAND_PRIOR_KM = 5;         // a band's own value counts fully from about this much driving in it
+const BAND_KM = 60;              // km remembered per speed band
+const BAND_PRIOR_KM = 15;        // a band's own value counts fully from about this much driving in it
 /** Typical climate control + on-board draw (kW) by outside temperature: [°C, kW]. */
 const AUX_KW = [[-10, 3.0], [0, 2.2], [10, 1.0], [18, 0.5], [24, 0.5], [30, 1.2], [38, 2.0]];
 /** Typical on-board draw (kW) with climate control off: control units, screens, pumps, fans. */
@@ -78,7 +77,7 @@ class RangeModel {
     }
 
     /**
-     * % per km for driving alone, once there is enough of it (>= 5 km and 2 %); else null. With a
+     * % per km for driving alone, once there is enough of it (>= 5 km and 2 %). With a
      * speed (km/h): that speed band's own value, leaning on the overall one while it has little driving.
      */
     drivePctPerKm(kmh) {
@@ -89,7 +88,8 @@ class RangeModel {
         const b = isNum(kmh) && kmh > 3 && this.st.drive && this.st.drive[speedBandOf(kmh)];
         if (!b || !(b.km > 0.5)) return a;
         const own = b.pct / b.km;
-        if (!(own > 0.1 * s && own < 15 * s)) return a;
+        // A BEV's scale keeps this floor proportional to pack capacity; reject implausible coasting readings.
+        if (!(own > 0.9 * s && own < 15 * s)) return a;
         const w = b.km / (b.km + BAND_PRIOR_KM);
         return own * w + a * (1 - w);
     }
@@ -99,7 +99,7 @@ class RangeModel {
         const b = this.st.driveOff && this.st.driveOff[speedBandOf(kmh)];
         if (!b || b.km < 3) return null;
         const a = b.pct / b.km;
-        return a > 0.1 * this.scale && a < 15 * this.scale ? a : null;
+        return a > 0.9 * this.scale && a < 15 * this.scale ? a : null;
     }
 
     /**
@@ -233,7 +233,8 @@ class RangeModel {
      * seat / steering-wheel heating now.
      */
     range(use, tC, kwhPerPct, climate, pace, comfortKw) {
-        const v = isNum(pace) && pace > 3 ? clamp(pace, 8, 150) : this.evSpeed();
+        const typicalSpeed = this.evSpeed();
+        const v = isNum(pace) && pace > 3 ? clamp(0.25 * pace + 0.75 * typicalSpeed, 8, 150) : typicalSpeed;
         const a = this.drivePctPerKm(v);
         if (!a) return null;
         const aux = this.auxRate(tC, kwhPerPct, climate), off = this.auxRate(tC, kwhPerPct, false);
