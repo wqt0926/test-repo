@@ -26,9 +26,12 @@
  *               moving; longer is parking): the climate draw costs range by the hour, so per km it
  *               is draw / speed (more of it in slow traffic)
  *
- * Range per % = 1 / (driving % per km at the pace + (climate + comfort % per hour) / pace).
+ * Range per % = 1 / total use per km in the climate state now (see TOTAL_KM; the pace's speed band on top), plus
+ * seat heating per hour / speed. Before 5 km of total use: 1 / (driving % per km at the pace + (climate + comfort
+ * % per hour) / pace).
  * The state is a plain object (persisted by the app): { learn: {km, pct}, drive: {band: {km, pct}},
- * driveOff: {band: {km, pct}}, aux / acAux: {band: {h, pct}}, base: {h, pct}, evSpeed: {km, h} }. Older entries fade out (each total is scaled down past its limit).
+ * driveOff: {band: {km, pct}}, aux / acAux: {band: {h, pct}}, base: {h, pct}, evSpeed: {km, h},
+ * tot: { all / on / off: {km, pct} } }. Older entries fade out (each total is scaled down past its limit).
  */
 const LEARN_KM = 60;             // electric driving remembered for the use per km
 const AUX_H = 2;                 // hours of climate draw remembered per temperature band
@@ -56,6 +59,20 @@ const AUX_CAP = 2.5;
 const STAND_RISE = 0.3;
 /** Learned climate draws from before 2.12 were biased high (see learn()): dropped once, relearned. */
 const AUX_V = 2;
+/*
+ * Total use: what the car really used per km, everything in (driving, climate, on-board, stops in traffic), as a
+ * trip computer's kWh / 100 km - over the last TOTAL_KM km, and apart with the climate on / off over the last
+ * STATE_KM km each. The range divides by this, not by driving + climate-kW / speed added back together: that sum
+ * moved with every error in either part and with the pace twice (the speed band and the climate's hours per km),
+ * and its climate-off / on swing came from a typical draw rather than the car's own (2026-11-30, iX3).
+ * A climate state with little driving leans on the overall figure (STATE_PRIOR_KM), shifted by the climate's
+ * learned or typical draw but never by more than CLIMATE_SHARE of it; learned, the two may differ by at most
+ * STATE_SPREAD (the car's own data: winter heating can cost a third).
+ */
+const TOTAL_KM = 100, STATE_KM = 60, STATE_PRIOR_KM = 20, CLIMATE_SHARE = 0.2, STATE_SPREAD = 0.35;
+/** The pace's effect on the total: the speed band's driving use against the overall one, within these. */
+const PACE_FACTOR = [0.85, 1.3];
+const stateOf = (climate) => (climate === false ? 'off' : climate === true || climate === 'ac' ? 'on' : null);
 
 const isNum = (v) => typeof v === 'number' && isFinite(v);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -189,6 +206,41 @@ class RangeModel {
         return v && v.h >= 0.1 ? clamp(v.km / v.h, 12, 110) : 35;
     }
 
+    /** One stretch into the total use (% of charge, seat heating taken out, over km): overall and its climate state's. */
+    addTotal(used, km, climate) {
+        if (!isNum(used) || !(km >= 0)) return;
+        const T = this.st.tot || (this.st.tot = {});
+        const add = (key, max) => { const o = T[key] || (T[key] = { km: 0, pct: 0 }); o.km += km; o.pct += used; fade(o, 'km', max); };
+        add('all', TOTAL_KM);
+        const s = stateOf(climate);           // 'mixed' / not known: the overall figure only
+        if (s) add(s, STATE_KM);
+    }
+
+    /**
+     * Total use in % per km with the climate in this state (see TOTAL_KM), or null before 5 km of it. kwhPerPct and tC
+     * for the climate's draw while a state has little driving of its own.
+     */
+    totalPctPerKm(climate, tC, kwhPerPct) {
+        const T = this.st.tot, s = this.scale;
+        if (!T || !T.all || T.all.km < 5) return null;
+        const all = T.all.pct / T.all.km;
+        if (!(all > 0.7 * s && all < 10 * s)) return null;
+        const state = stateOf(climate);
+        if (!state || !(kwhPerPct > 0)) return all;
+        const on = T.on ? T.on.km : 0, off = T.off ? T.off.km : 0, shareOn = on + off > 0 ? on / (on + off) : 0.5;
+        // the climate's own share of the total (learned draw, else typical), per km at the typical speed, bounded
+        const onClimate = climate === 'ac' ? 'ac' : true;
+        const dRate = Math.max(0, this.auxRate(tC, kwhPerPct, onClimate).rate - this.auxRate(tC, kwhPerPct, false).rate);
+        const delta = Math.min(CLIMATE_SHARE * all, dRate / Math.max(AUX_V_MIN, this.evSpeed()));
+        const prior = state === 'on' ? all + delta * (1 - shareOn) : all - delta * shareOn;
+        const o = T[state];
+        if (!o || !(o.km > 0.5)) return prior;
+        const own = o.pct / o.km;
+        if (!(own > 0.5 * s && own < 12 * s)) return prior;
+        const w = o.km / (o.km + STATE_PRIOR_KM);
+        return clamp(own * w + prior * (1 - w), all * (1 - STATE_SPREAD), all * (1 + STATE_SPREAD));
+    }
+
     /**
      * One stretch between two charge readings with the engine off throughout: used % of charge
      * (regen makes it smaller), over h hours and km, at tC outside. Standing / creeping teaches the
@@ -224,9 +276,12 @@ class RangeModel {
             // a stop in traffic is part of the trip's time (its climate draw is too); parking is not
             this.stoodH += h;
             if (this.stoodH <= STOP_H && st.evSpeed) { st.evSpeed.h += h; fade(st.evSpeed, 'h', SPEED_H); }
+            // and part of the trip's total use, as a trip computer counts it
+            if (this.stoodH <= STOP_H) this.addTotal(used, 0, climate);
             return;
         }
         this.stoodH = 0;
+        this.addTotal(used, km, climate);
         const learnDriving = !mixed || isNum(climateKwh);
         if (learnDriving) {
             const net = used - auxUsed(h, climateKwh), L = st.learn || (st.learn = { km: 0, pct: 0 });
@@ -288,15 +343,30 @@ class RangeModel {
         const typical = this.evSpeed();
         const v = isNum(pace) && pace > 3 ? clamp(0.25 * pace + 0.75 * typical, 8, 150) : typical;
         const a = this.drivePctPerKm(v);
-        if (!a) return null;
         const aux = this.auxRate(tC, kwhPerPct, climate), off = this.auxRate(tC, kwhPerPct, false);
         const comfort = isNum(comfortKw) && comfortKw > 0 ? comfortKw / kwhPerPct : 0;
         // the hourly draws per km at the speed the rest of the charge is driven at, never under AUX_V_MIN: a jam
         // or a car park now doesn't make every remaining km pay for an hour of A/C
         const av = Math.max(AUX_V_MIN, v);
+        const r = (k) => (isNum(use) ? use * k : null);
+        // the total use, once learned: what the car really used per km in this climate state, the pace's speed band
+        // (its driving use against the overall one) on top
+        const total = this.totalPctPerKm(climate, tC, kwhPerPct);
+        if (total !== null) {
+            const overall = this.drivePctPerKm(null);
+            const f = a && overall ? clamp(a / overall, PACE_FACTOR[0], PACE_FACTOR[1]) : 1;
+            const kppOf = (t, c) => 1 / (t * f + c / av);
+            const kpp = kppOf(total, comfort);
+            const tOff = climate === false ? total : this.totalPctPerKm(false, tC, kwhPerPct);
+            return {
+                kpp, mid: r(kpp), noAux: isNum(use) && a ? use / a : null, aux, pace: v, perKm: a || total * f, total: true,
+                climateKm: climate === false || !isNum(use) || tOff === null ? 0 : Math.max(0, r(kppOf(tOff, comfort)) - r(kpp)),
+                comfortKm: isNum(use) ? r(kppOf(total, 0)) - r(kpp) : null,
+            };
+        }
+        if (!a) return null;
         const kppAt = (auxRate, c) => 1 / (a + (auxRate + c) / av);
         const kpp = kppAt(aux.rate, comfort);
-        const r = (k) => (isNum(use) ? use * k : null);
         return {
             kpp, mid: r(kpp), noAux: isNum(use) ? use / a : null, aux, pace: v, perKm: a,
             climateKm: climate === false || !isNum(use) ? 0 : Math.max(0, r(kppAt(off.rate, comfort)) - r(kpp)),

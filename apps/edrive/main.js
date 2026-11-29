@@ -928,6 +928,21 @@ mgu.run({
             return { lo: lo * k, hi: hi * k, mid: (lo + hi) / 2 * k };
         }
         /**
+         * The km per % shown, smoothed over KPP_TAU per climate state: the charge, pace and seat heating move it a
+         * little with every reading, and the number jumped with them. Switching the climate on or off shows that
+         * state's own figure at once (it is kept apart); one not asked for in KPP_KEEP starts afresh.
+         */
+        const KPP_TAU = 120, KPP_KEEP = 10 * 60000, kppSmooth = {};
+        function smoothKpp(climate, kpp) {
+            if (!G.isNum(kpp) || !(kpp > 0)) return kpp;
+            const key = String(climate), now = Date.now(), s = kppSmooth[key];
+            if (!s || now - s.t > KPP_KEEP || usingDemo()) { kppSmooth[key] = { v: kpp, t: now }; return kpp; }
+            const dt = Math.max(0, now - s.t) / 1000;
+            s.v += (kpp - s.v) * dt / (dt + KPP_TAU);
+            s.t = now;
+            return s.v;
+        }
+        /**
          * Electric range at charge soc: { mid, lo, hi, kpp (km per %), learned, res (engine-start %), full,
          * auxKw (climate + on-board draw), auxLearned, auxKm (range it costs), climate }. Only the charge
          * above the engine-start point counts. Learned: % per km driving + (% per hour climate / typical
@@ -944,10 +959,11 @@ mgu.run({
             const k = kwhPerPct(), m = model.range(use, tC, k, climate, pace, comfort), aux = m ? m.aux : model.auxRate(tC, k, climate);
             const base = { res, auxKw: aux.rate * k, auxLearned: aux.learned, climate, comfortKw: comfort || 0 };
             if (m) {
+                const kpp = smoothKpp(climate, m.kpp), mid = use === null ? null : use * kpp;
                 return Object.assign(base, {
-                    mid: m.mid, lo: use === null ? null : m.mid * 0.9, hi: use === null ? null : m.mid * 1.1,
-                    kpp: m.kpp, learned: true, full: m.kpp * span, auxKm: use === null ? null : m.noAux - m.mid,
-                    climateKm: m.climateKm, comfortKm: m.comfortKm, pace: m.pace, perKm: m.perKm,
+                    mid, lo: use === null ? null : mid * 0.92, hi: use === null ? null : mid * 1.08,
+                    kpp, learned: true, full: kpp * span, auxKm: use === null || !G.isNum(m.noAux) ? null : Math.max(0, m.noAux - mid),
+                    climateKm: m.climateKm, comfortKm: m.comfortKm, pace: m.pace, perKm: m.perKm, total: !!m.total,
                 });
             }
             // before driving is learned: the temperature curve (it already holds typical climate use);
@@ -1167,7 +1183,8 @@ mgu.run({
                 cv.text(dU(), 58 + rw, 196, 38, t.dim, { font: 'bold' });
                 if (has) cv.text(Math.round(D(e.lo)) + ' - ' + Math.round(D(e.hi)) + ' ' + dU(), 720, 150, 30, t.text, { font: 'bold', align: 'right' });
                 cv.text(bev ? 'down to ' + G.fmt(e.res, 0) + ' %' : 'engine starts at ' + G.fmt(e.res, 0) + ' %', 720, 196, 26, t.dim, { align: 'right' });
-                cv.text(e.learned ? 'learned from ' + Math.round(D(st.learn.km)) + ' ' + dU() : 'Learns while driving', 720, 236, 22, t.dim, { align: 'right' });
+                const learnedKm = e.total && st.tot && st.tot.all ? st.tot.all.km : st.learn ? st.learn.km : 0;
+                cv.text(e.learned ? 'learned from ' + Math.round(D(learnedKm)) + ' ' + dU() : 'Learns while driving', 720, 236, 22, t.dim, { align: 'right' });
             }
             // one status line under the number: low battery / engine on, else a missing or old charge reading
             const eu = d.engine ? model.enginePctPerKm(d.speed) : null;

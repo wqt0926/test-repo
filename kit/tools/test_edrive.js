@@ -670,6 +670,32 @@ const checks = [
         new RangeModel(fresh);
         assert(fresh.learn.km === 60, 'nothing to migrate: the driving use is kept whole');
     }],
+    ['B17. the range divides by the total use the car really had (18 kWh/100 km: ~410 km), climate off / on bounded', async () => {
+        const { RangeModel } = require(path.join(ROOT, 'apps', 'edrive', 'range.js'));
+        const K = 0.74, m = new RangeModel({});
+        m.scale = 0.12 / K;
+        // 100 km of city driving with the A/C on, 18 kWh/100 km all-in (stops included); a third of the time standing
+        let soc = 95, shown = 95, done = 0, i = 0;
+        while (done < 100) {
+            const h = 5 / 3600, moving = i++ % 3 !== 0, km = moving ? 37 * h : 0;
+            const kwh = moving ? 0.18 * km * 0.8 : 0.18 * 37 * h * 2 * 0.2;        // ~20 % of the use while standing
+            soc -= kwh / K;
+            const q = Math.floor(soc * 10) / 10, used = shown - q;
+            shown = q;
+            m.learn(used, h, km, 22, K, 'ac', 0);
+            done += km;
+        }
+        const allIn = m.st.tot.all.pct / m.st.tot.all.km * K * 100;
+        const on = m.range(100, 22, K, 'ac', 25, 0), off = m.range(100, 22, K, false, 25, 0);
+        assert(on && on.total && Math.abs(on.mid - 100 * K / (allIn / 100)) < 15, 'A/C on: the car\'s own average (' + allIn.toFixed(1) + ' kWh/100 km): ' + JSON.stringify(on));
+        assert(on.mid > 380 && on.mid < 440, 'about 410 km at 18 kWh/100 km: ' + Math.round(on.mid));
+        assert(off && off.mid > on.mid && off.mid / on.mid < 1.26, 'never driven with it off: off adds at most the climate\'s bounded share (' + Math.round(off.mid) + ')');
+        // the pace moves it only through the speed band, within PACE_FACTOR
+        const slow = m.range(100, 22, K, 'ac', 5, 0), fast = m.range(100, 22, K, 'ac', 60, 0);
+        assert(Math.abs(slow.mid - on.mid) / on.mid < 0.1 && Math.abs(fast.mid - on.mid) / on.mid < 0.15, JSON.stringify([slow.mid, on.mid, fast.mid]));
+        // before 5 km of it: the old sum, unchanged
+        assert.strictEqual(new RangeModel({ learn: { km: 20, pct: 4 } }).totalPctPerKm('ac', 22, K), null);
+    }],
     ['B15. live power drains electric batches and flushes before engine-on intervals', async () => {
         const bat = SPEC.config.battery, config = { battery: { fast: bat.fast, slow: {}, powerSign: bat.powerSign, packV: bat.packV } };
         const data = { E54D: 376.46, E561: -79.13 }, round = bat.fast.hvV.length;
