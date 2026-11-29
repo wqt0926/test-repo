@@ -637,6 +637,39 @@ const checks = [
         assert(range && Math.abs(range.mid - 70 * 0.74 / 0.19) < 2, JSON.stringify(range));
         assert(city && city.pace === 82.5 && Math.abs(city.mid - range.mid) < 20, JSON.stringify([range, city]));
     }],
+    ['B16. A/C on an iX3: the draw learned from noisy 0.1 % readings is not biased high, and a slow pace does not halve the range', async () => {
+        const { RangeModel } = require(path.join(ROOT, 'apps', 'edrive', 'range.js'));
+        const K = 0.74, drive = 16 / 100 / K, m = new RangeModel({});
+        m.scale = 0.12 / K;
+        // 40 km climate off, then 40 km with the A/C drawing 0.8 kW (+0.3 kW on-board), charge read every 5 s in 0.1 % steps
+        let soc = 90, shown = 90;
+        const step = (climate, kw) => {
+            const h = 5 / 3600, km = 40 * h;
+            soc -= drive * km + (0.3 + kw) * h / K;
+            const q = Math.floor(soc * 10) / 10, used = shown - q;
+            shown = q;
+            m.learn(used, h, km, 22, K, climate, 0);
+        };
+        for (let i = 0; i < 3600; i++) step(false, 0);
+        for (let i = 0; i < 3600; i++) step('ac', 0.8);
+        const acKw = m.auxRate(22, K, 'ac').rate * K;
+        assert(Math.abs(acKw - 1.1) < 0.25, 'A/C + on-board draw learned near 1.1 kW, not several: ' + acKw.toFixed(2));
+        assert(Math.abs(m.drivePctPerKm(40) * K * 100 - 16) < 1, 'the driving use stays near 16 kWh/100 km');
+        [40, 5].forEach((pace) => {
+            const off = m.range(80, 22, K, false, pace, 0), on = m.range(80, 22, K, 'ac', pace, 0);
+            assert(off && on && on.mid / off.mid > 0.8, 'pace ' + pace + ': the A/C costs under 20 % (' + JSON.stringify([off && off.mid, on && on.mid]) + ')');
+        });
+        // a learned draw far above the typical one for the temperature is capped
+        const capped = new RangeModel({ acAux: { b3: { h: 2, pct: 2 * 10 / K } } });     // 10 kW "learned"
+        assert(capped.auxRate(22, K, 'ac').rate * K < 5, 'a 10 kW learned A/C draw is capped');
+        // states learned before the fix: climate bands dropped, driving kept but light; fresh states untouched
+        const old = { aux: { b3: { h: 2, pct: 9 } }, acAux: { b3: { h: 2, pct: 9 } }, learn: { km: 60, pct: 6 }, drive: { v1: { km: 60, pct: 6 } } };
+        new RangeModel(old);
+        assert(!old.aux && !old.acAux && old.learn.km === 10 && old.drive.v1.km === 15 && old.auxV === 2, JSON.stringify(old));
+        const fresh = { learn: { km: 60, pct: 6 } };
+        new RangeModel(fresh);
+        assert(fresh.learn.km === 60, 'nothing to migrate: the driving use is kept whole');
+    }],
     ['B15. live power drains electric batches and flushes before engine-on intervals', async () => {
         const bat = SPEC.config.battery, config = { battery: { fast: bat.fast, slow: {}, powerSign: bat.powerSign, packV: bat.packV } };
         const data = { E54D: 376.46, E561: -79.13 }, round = bat.fast.hvV.length;

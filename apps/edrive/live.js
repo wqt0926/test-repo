@@ -265,7 +265,10 @@ module.exports = function live(ctx, sh) {
                         kw: G.isNum(kw) ? Math.max(0, kw) : 0,
                         auxKw: d.climate === false ? 0
                             : G.isNum(kw) ? Math.max(0, kw - (fallback ? 0 : c.seats + c.wheel)) : 0,
-                        known: d.climate === false || cp.how !== 'estimated',
+                        // what is learned from: measured now, or the climate unit's own figures. Not 'last measured':
+                        // a standing figure (often just after the A/C went on, cooling the cabin down at full power)
+                        // held for 30 minutes of driving taught the range several kW of A/C
+                        known: d.climate === false || cp.how === 'measured' || cp.how === 'climate unit',
                     };
                 }
                 return climateSample;

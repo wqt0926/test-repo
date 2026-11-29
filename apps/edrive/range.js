@@ -44,6 +44,18 @@ const AUX_KW = [[-10, 3.0], [0, 2.2], [10, 1.0], [18, 0.5], [24, 0.5], [30, 1.2]
 const BASE_KW = 0.3;
 /** Typical extra draw (kW) of the A/C compressor by outside temperature: [°C, kW] (cold: dehumidifying). */
 const AC_KW = [[0, 0.5], [10, 0.8], [18, 1.0], [25, 1.5], [35, 2.5]];
+/**
+ * The climate's draw costs range by the hour; per km it is draw / speed. That speed (the typical electric speed,
+ * leaning a quarter on the pace now) is never taken under this floor in km/h: in a car park or a jam the A/C made
+ * every remaining km pay for its hours (2026-11-29, iX3: half the range gone with the A/C on).
+ */
+const AUX_V_MIN = 20;
+/** A learned climate draw counts up to this many times the typical one for the temperature (a sanity cap). */
+const AUX_CAP = 2.5;
+/** Standing: a charge rising more than this (%) between two readings is charging, not a draw; less is noise. */
+const STAND_RISE = 0.3;
+/** Learned climate draws from before 2.12 were biased high (see learn()): dropped once, relearned. */
+const AUX_V = 2;
 
 const isNum = (v) => typeof v === 'number' && isFinite(v);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -75,6 +87,17 @@ class RangeModel {
         // learned before 2.1: stretches of standing with the engine charging counted too (e.g. +18 %/km)
         const A = st.engineAll;
         if (A && A.km > 0 && Math.abs(A.pct / A.km) > ENGINE_MAX_PCT_KM) { delete st.engineAll; delete st.engineUse; }
+        // learned before 2.12: the climate draw while driving was summed from stretches clipped at 0, so the noise
+        // of the charge reading (0.1 % steps every few seconds) only ever added - several kW where 1 was drawn - and
+        // the same too-high draw was taken out of the driving use per km. With climate bands learned the old way, the
+        // bands go and the driving use is kept but light (about 10 km overall, BAND_PRIOR_KM per band) to relearn soon.
+        if (st.auxV !== AUX_V && (st.aux || st.acAux)) {
+            delete st.aux; delete st.acAux;
+            const light = (o, km) => { if (o && o.km > km) { const f = km / o.km; o.km *= f; o.pct *= f; } };
+            light(st.learn, 10);
+            if (st.drive) Object.keys(st.drive).forEach((k) => light(st.drive[k], BAND_PRIOR_KM));
+        }
+        st.auxV = AUX_V;
     }
 
     /**
@@ -156,7 +179,7 @@ class RangeModel {
         const typ = (auxKwTypical(tC) + (ac ? acKwTypical(tC) : 0)) / kwhPerPct;
         const b = isNum(tC) && bands && bands[bandOf(tC)];
         if (!b || b.h < 0.25) return { rate: typ, learned: false, climate };
-        const w = Math.min(1, b.h), own = Math.max(0, b.pct / b.h);
+        const w = Math.min(1, b.h), own = clamp(b.pct / b.h, 0, typ * AUX_CAP);
         return { rate: own * w + typ * (1 - w), learned: true, climate };
     }
 
@@ -184,7 +207,9 @@ class RangeModel {
         // seat / steering-wheel heating: on with or without the climate - not part of what is learned
         if (isNum(comfortKw) && comfortKw > 0 && kwhPerPct > 0) used -= comfortKw * h / kwhPerPct;
         if (km < 0.05) {
-            if (used <= -0.05 || (!isNum(tC) && climate !== false)) return;  // charge rising: not a draw
+            // charge rising: not a draw. (A small rise is the reading's noise and is summed like a drop, else
+            // only the drops would count and the draw would come out too high.)
+            if (used < -STAND_RISE || (!isNum(tC) && climate !== false)) return;
             if (!mixed) {
                 let b;
                 if (climate === false) b = st.base || (st.base = { h: 0, pct: 0 });
@@ -234,9 +259,13 @@ class RangeModel {
                         c.pct += Math.max(0, baseAux * sample.h + sample.climateKwh / kwhPerPct);
                         fade(c, 'h', AUX_H);
                     } else {
+                        // what it used above the climate-off yardstick, summed with its sign: a stretch is a few
+                        // seconds and the reading moves in steps, so stretches fall either side of the yardstick.
+                        // Clipping each at 0 kept only the ones above: 6.6 kW learned where 1.1 kW was drawn
+                        // (2026-11-29, iX3). The sum is clipped when read (auxRate).
                         const off = this.driveOffPctPerKm(sample.km / sample.h);
                         if (off !== null) {
-                            c.h += sample.h; c.pct += Math.max(0, sampleUsed - sampleComfort - off * sample.km);
+                            c.h += sample.h; c.pct += sampleUsed - sampleComfort - off * sample.km;
                             fade(c, 'h', AUX_H);
                         }
                     }
@@ -262,7 +291,10 @@ class RangeModel {
         if (!a) return null;
         const aux = this.auxRate(tC, kwhPerPct, climate), off = this.auxRate(tC, kwhPerPct, false);
         const comfort = isNum(comfortKw) && comfortKw > 0 ? comfortKw / kwhPerPct : 0;
-        const kppAt = (auxRate, c) => 1 / (a + (auxRate + c) / v);
+        // the hourly draws per km at the speed the rest of the charge is driven at, never under AUX_V_MIN: a jam
+        // or a car park now doesn't make every remaining km pay for an hour of A/C
+        const av = Math.max(AUX_V_MIN, v);
+        const kppAt = (auxRate, c) => 1 / (a + (auxRate + c) / av);
         const kpp = kppAt(aux.rate, comfort);
         const r = (k) => (isNum(use) ? use * k : null);
         return {
