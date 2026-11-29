@@ -151,14 +151,64 @@ class Demo {
 }
 
 /* ---------- started with the car (app.json autostart), without the screens ----------
- * The charge for other apps (Cluster functions' SOC, kW and range) while the app is not opened: only while one of
- * them asks for it (WANTED fresh) and the car is not locked and left, read every BG_READ_MS, written to SHARED with
- * no power or range (those come with the screens). A car known to have no high-voltage battery (battery.json
- * noHybrid, setting "Drive system" not set to one) reads nothing. Opened, start() takes its link over and stops this. */
+ * The charge and learned range for other apps (eDrive Cluster, Cluster functions' SOC, kW and range) while the app is
+ * not opened: only while one of them asks for it (WANTED fresh) and the car is not locked and left, read every
+ * BG_READ_MS, written to SHARED. A car known to have no high-voltage battery (battery.json noHybrid, setting "Drive
+ * system" not set to one) reads nothing. Opened, start() takes its link over and stops this. */
 const SHARED = '/tmp/mgu-edrive.json', WANTED = '/tmp/mgu-edrive-wanted.json', BG_READ_MS = 10000, BG_WANTED_MS = 5000;
+function bgRangeKm(soc, st, settings, ambient) {
+    if (!G.isNum(soc)) return { rangeKm: null, learned: false };
+    const hy = settings.get('hybrid');
+    const bev = hy === 'bev' || (hy !== 'yes' && !!st.bev);
+    const model = new RangeModel(st);
+    const soh = G.isNum(st.soh) ? st.soh / 100 : 1;
+    const cap = G.isNum(st.cap) && st.cap > 0 ? st.cap : (Number(settings.get('capacity')) || (bev ? 74 : 12)) * soh;
+    const kwhPerPct = Math.max(0.05, cap / 100);
+    model.scale = Math.min(1, 0.12 / kwhPerPct);
+    let res;
+    if (bev) {
+        const b = Number(settings.get('bevReserve'));
+        res = isFinite(b) && b > 0 ? Math.min(50, b) : 0;
+    } else {
+        const s = settings.get('reserve');
+        if (s != null && s !== 'auto' && isFinite(+s)) res = +s;
+        else {
+            const e = (st.engineStarts || []).filter((x) => x > HOLD_TOP).sort((a, b) => a - b);
+            res = Math.max(HOLD_TOP, e.length >= 2 ? e[Math.floor(e.length / 2)] : RESERVE);
+        }
+    }
+    const span = Math.max(1, 100 - res), cspan = bev ? 100 : span, use = Math.max(0, soc - res);
+    const m = model.range(use, ambient, kwhPerPct, null, null, 0);
+    if (m && G.isNum(m.mid)) return { rangeKm: Math.round(m.mid), learned: true };
+    const t = G.isNum(ambient) ? ambient : 10;
+    if (bev) {
+        const full = kwhPerPct * 100 / (curve(BEV_USE, t) / 100);
+        return { rangeKm: Math.round(use * full / cspan), learned: false };
+    }
+    const r20 = Number(settings.get('range20')) || 50, k = r20 / 50, c = RANGE_CURVE;
+    let lo, hi;
+    if (t >= c[c.length - 1][0]) { lo = c[c.length - 1][1]; hi = c[c.length - 1][2]; }
+    else if (t <= c[0][0]) {
+        const d = c[0][0] - t, sl = (c[1][1] - c[0][1]) / (c[1][0] - c[0][0]), sh = (c[1][2] - c[0][2]) / (c[1][0] - c[0][0]);
+        lo = Math.max(15, c[0][1] - sl * d); hi = Math.max(18, c[0][2] - sh * d);
+    } else {
+        let i = 0;
+        while (t > c[i + 1][0]) i++;
+        const f = (t - c[i][0]) / (c[i + 1][0] - c[i][0]);
+        lo = c[i][1] + (c[i + 1][1] - c[i][1]) * f; hi = c[i][2] + (c[i + 1][2] - c[i][2]) * f;
+    }
+    return { rangeKm: Math.round(use * ((lo + hi) / 2 * k) / cspan), learned: false };
+}
 function background(bg) {
     const { settings, log } = bg;
     const cfg = Object.assign({ ecu: 7, soc: [] }, (bg.spec.config && bg.spec.config.battery) || {});
+    const S = (bg.spec.config && bg.spec.config.scaling) || {};
+    const sc = (k, raw) => {
+        const c = S[k];
+        if (!c || raw === undefined || raw === null || raw === c.invalid) return null;
+        const v = raw * c.factor + (c.offset || 0);
+        return c.max != null && v > c.max ? null : v;
+    };
     let st = {};
     try { st = JSON.parse(fs.readFileSync(path.join(bg.dataDir, 'battery.json'), 'utf8')) || {}; } catch (e) { /* first run */ }
     const hy = settings.get('hybrid');
@@ -168,12 +218,15 @@ function background(bg) {
     diag.init();
     const reader = new DidReader(diag, { ecu: cfg.ecu });
     Object.assign(reader.pick, st.pick || {});
-    let left = false, busy = false, said = false, stopped = false;
+    let left = false, busy = false, said = false, stopped = false, ambient = null;
     Promise.resolve(bg.signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
         VehicleCondition: (v) => { const n = Car.conditionOf(v && v.statusConditionVehicle); if (n !== undefined) left = n <= 3; },
     }, log)).catch(() => { /* read anyway */ });
+    Promise.resolve(bg.signals.watch('de.bmw.infrastructure.EnvironmentalInformation', '1', {
+        ExteriorTemperature: (v) => { const a = sc('ambient', v && v.temperatureExterior); if (a !== null) ambient = a; },
+    }, log)).catch(() => { /* fallback to 10 C */ });
     const wanted = () => {
-        try { const w = JSON.parse(fs.readFileSync(WANTED, 'utf8')); return Date.now() - w.t < BG_WANTED_MS && !!(w.soc || w.power); } catch (e) { return false; }
+        try { const w = JSON.parse(fs.readFileSync(WANTED, 'utf8')); return Date.now() - w.t < BG_WANTED_MS && !!(w.soc || w.power || w.range); } catch (e) { return false; }
     };
     async function read() {
         if (stopped || busy || left || !diag.available || !wanted()) return;
@@ -181,8 +234,9 @@ function background(bg) {
         try {
             const soc = await reader.value('soc', cfg.soc);
             if (stopped || !G.isNum(soc)) return;
-            if (!said) { log.info('background: the charge for other apps (' + G.fmt(soc, 1) + ' %)'); said = true; }
-            const out = { t: Date.now(), kw: null, soc, rangeKm: null, kwRead: null, fast: false, limitOut: null, limitIn: null };
+            const est = bgRangeKm(soc, st, settings, ambient);
+            if (!said) { log.info('background: the charge for other apps (' + G.fmt(soc, 1) + ' %, ' + (est.rangeKm !== null ? est.rangeKm + ' km' : '--') + ')'); said = true; }
+            const out = { t: Date.now(), kw: null, soc, rangeKm: est.rangeKm, learned: est.learned, kwRead: null, fast: false, limitOut: null, limitIn: null };
             fs.writeFileSync(SHARED + '.tmp', JSON.stringify(out), { mode: 0o644 });
             fs.chmodSync(SHARED + '.tmp', 0o644);
             fs.renameSync(SHARED + '.tmp', SHARED);
@@ -966,7 +1020,7 @@ mgu.run({
                 const e = G.isNum(d.soc) && !d.stale ? estimate(d.soc, d.ambient, d.climate, d.pace, comfortKw(d)) : null;
                 const ps = lv.powerShare();
                 const out = { t: Date.now(), kw: p && G.isNum(p.kw) ? +p.kw.toFixed(1) : null, soc: G.isNum(d.soc) && !d.stale ? d.soc : null,
-                    rangeKm: e && G.isNum(e.mid) ? Math.round(e.mid) : null,
+                    rangeKm: e && G.isNum(e.mid) ? Math.round(e.mid) : null, learned: !!(e && e.learned),
                     kwRead: G.isNum(ps.kwRead) ? +ps.kwRead.toFixed(1) : null, fast: ps.fast,
                     limitOut: G.isNum(ps.out) ? Math.round(ps.out) : null, limitIn: G.isNum(ps.in) ? Math.round(ps.in) : null };
                 fs.writeFileSync(SHARED + '.tmp', JSON.stringify(out), { mode: 0o644 });

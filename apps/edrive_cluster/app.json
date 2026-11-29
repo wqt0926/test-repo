@@ -1,0 +1,90 @@
+{
+  "id": "edrive_cluster",
+  "title": "eDrive Cluster",
+  "description": "Replaces BMW's pessimistic factory electric range on the instrument cluster (and optionally the windscreen HUD) with eDrive's learned real-world range and battery %, via cluster-render",
+  "version": "1.0.0",
+  "autostart": true,
+  "vendor": "custom",
+  "loggingId": "OAA5",
+  "iconGlyph": "battery",
+  "mguHmi": ["ID7", "ID8"],
+  "requires": { "idrive7-renderd": "2.1.15" },
+  "signals": {
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "car switching off or parked: drop layers so cluster-render's mapping guard never trips",
+      "VehicleCondition": "s"
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "eDrive Cluster",
+      "buttons": [
+        ["BTN_TEST", "Preview on cluster"],
+        ["BTN_GRID", "Align border"],
+        ["BTN_PAGE", "Next page"],
+        ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {"key": "panelEnabled", "label": "Show on instrument cluster", "type": "bool", "default": true, "group": "Instrument cluster"},
+    {"key": "panelStyle", "label": "Cluster style", "type": "choice", "default": "oem", "when": {"panelEnabled": [true]}, "group": "Instrument cluster", "options": [
+      ["oem", "OEM cover (opaque, replaces factory)"],
+      ["pill", "Floating pill"],
+      ["minimal", "Transparent text"]
+    ]},
+    {"key": "panelContent", "label": "Cluster readout", "type": "choice", "default": "range_soc", "when": {"panelEnabled": [true]}, "group": "Instrument cluster", "options": [
+      ["range_soc", "Range + battery %"],
+      ["range", "Range only"],
+      ["full", "Range + % + kW"]
+    ]},
+    {"key": "panelColor", "label": "Accent colour", "type": "choice", "default": "oem_blue", "when": {"panelEnabled": [true]}, "group": "Instrument cluster", "options": [
+      ["oem_blue", "eDrive Blue"],
+      ["white", "OEM White"],
+      ["green", "Eco Green"],
+      ["amber", "Classic Amber"]
+    ]},
+    {"key": "panelBg", "label": "Cover background", "type": "choice", "default": "black", "when": {"panelEnabled": [true], "panelStyle": ["oem", "pill"]}, "group": "Instrument cluster", "options": [
+      ["black", "Pure black (#000000)"],
+      ["kombi", "KOMBI dark (#080b10)"]
+    ]},
+    {"key": "socBar", "label": "Battery charge bar", "type": "bool", "default": true, "when": {"panelEnabled": [true], "panelStyle": ["oem", "pill"]}, "group": "Instrument cluster"},
+    {"key": "showEdriveTag", "label": "Show eDrive icon", "type": "bool", "default": true, "when": {"panelEnabled": [true]}, "group": "Instrument cluster"},
+
+    {"key": "panelX", "label": "Cluster X (coarse)", "type": "number", "unit": "px", "default": 1540, "when": {"panelEnabled": [true]}, "group": "Cluster position",
+      "steps": [0, 40, 80, 120, 160, 200, 240, 280, 320, 360, 400, 440, 480, 520, 560, 600, 640, 680, 720, 760, 800, 840, 880, 920, 960, 1000, 1040, 1080, 1120, 1160, 1200, 1240, 1280, 1320, 1360, 1400, 1440, 1480, 1520, 1540, 1560, 1580, 1600, 1620, 1640, 1660, 1680, 1700, 1720, 1740]},
+    {"key": "panelXFine", "label": "Cluster X (fine)", "type": "number", "unit": "px", "default": 0, "when": {"panelEnabled": [true]}, "group": "Cluster position",
+      "steps": [-20, -18, -16, -14, -12, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]},
+    {"key": "panelY", "label": "Cluster Y (coarse)", "type": "number", "unit": "px", "default": 580, "when": {"panelEnabled": [true]}, "group": "Cluster position",
+      "steps": [0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240, 260, 280, 300, 320, 340, 360, 380, 400, 420, 440, 460, 480, 500, 520, 540, 560, 580, 600, 620, 640, 660]},
+    {"key": "panelYFine", "label": "Cluster Y (fine)", "type": "number", "unit": "px", "default": 0, "when": {"panelEnabled": [true]}, "group": "Cluster position",
+      "steps": [-20, -18, -16, -14, -12, -10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]},
+    {"key": "panelScale", "label": "Cluster size", "type": "number", "unit": "%", "default": 100, "when": {"panelEnabled": [true]}, "group": "Cluster position",
+      "steps": [60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]},
+    {"key": "panelAlignGrid", "label": "Alignment border on cluster", "type": "bool", "default": false, "when": {"panelEnabled": [true]}, "group": "Cluster position"},
+
+    {"key": "hudEnabled", "label": "Show on windscreen HUD", "type": "bool", "default": false, "group": "Windscreen HUD"},
+    {"key": "hudContent", "label": "HUD readout", "type": "choice", "default": "range_soc", "when": {"hudEnabled": [true]}, "group": "Windscreen HUD", "options": [
+      ["range_soc", "Range + battery %"],
+      ["range", "Range only"],
+      ["full", "Range + % + kW"]
+    ]},
+    {"key": "hudX", "label": "HUD X offset", "type": "number", "unit": "px", "default": 140, "when": {"hudEnabled": [true]}, "group": "Windscreen HUD",
+      "steps": [-160, -140, -120, -100, -80, -60, -40, -20, 0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240]},
+    {"key": "hudY", "label": "HUD Y offset", "type": "number", "unit": "px", "default": 60, "when": {"hudEnabled": [true]}, "group": "Windscreen HUD",
+      "steps": [-120, -100, -80, -60, -40, -20, 0, 20, 40, 60, 80, 100, 120, 140, 160]},
+    {"key": "hudScale", "label": "HUD size", "type": "number", "unit": "%", "default": 100, "when": {"hudEnabled": [true]}, "group": "Windscreen HUD",
+      "steps": [60, 70, 80, 90, 100, 110, 120, 130, 140]},
+
+    {"key": "distUnit", "label": "Distance unit", "type": "choice", "default": "km", "group": "General", "options": [
+      ["km", "km"],
+      ["mi", "miles"]
+    ]},
+    {"key": "staleAction", "label": "When eDrive has no data", "type": "choice", "default": "hide", "group": "General", "options": [
+      ["hide", "Hide overlay (show factory)"],
+      ["dash", "Show -- placeholder"]
+    ]}
+  ]
+}
